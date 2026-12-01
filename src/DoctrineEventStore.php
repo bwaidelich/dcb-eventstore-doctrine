@@ -171,7 +171,9 @@ final class DoctrineEventStore implements EventStore
             if (self::isSingleEventTypeQuery($query)) {
                 $this->addDcbQueryWhereConstraints($queryBuilder, $query);
             } else {
-                $this->addDcbQueryConstraints($queryBuilder, $query);
+                $backwards = $options->backwards ?? false;
+                $positionCondition = $options?->from !== null ? 'sequence_number ' . ($backwards ? '<=' : '>=') . ' :minimumPosition' : null;
+                $this->addDcbQueryConstraints($queryBuilder, $query, $positionCondition, $options?->limit, $backwards);
             }
             return self::fetchSequencedEvents($queryBuilder);
         } catch (DbalException|JsonException $e) {
@@ -305,7 +307,7 @@ final class DoctrineEventStore implements EventStore
         if ($condition !== null) {
             try {
                 $conditionQueryBuilder = $this->config->connection->createQueryBuilder()->select('1')->from($this->config->eventTableName, 'events');
-                $this->addDcbQueryConstraints($conditionQueryBuilder, $condition->failIfEventsMatch);
+                $this->addDcbQueryConstraints($conditionQueryBuilder, $condition->failIfEventsMatch, $condition->after !== null ? 'sequence_number > :highestSequenceNumber' : null);
                 if ($condition->after !== null) {
                     $conditionQueryBuilder->andWhere('events.sequence_number > :highestSequenceNumber');
                     $conditionQueryBuilder->setParameter('highestSequenceNumber', $condition->after->value);
@@ -401,33 +403,77 @@ final class DoctrineEventStore implements EventStore
     }
 
     /**
+     * Joins a derived table with the sequence numbers of all events matching $dcbQuery.
+     *
+     * The derived table is bounded, so that paging through the matching events doesn't collect all of them for every page (see docs/decisions.md):
+     * - $positionCondition (which has to be repeated in the outer query) applies to each criterion, except for "onlyLastEvent" of a backwards read,
+     *   because the last matching event before the position isn't the last matching event
+     * - With a $limit, a query item with event types, but without tags and "onlyLastEvent", results in one criterion per event type
+     *   that walks the index on (type, sequence_number) and stops after $limit rows. If all criteria are limited like this, the
+     *   derived table is limited as well, so that only $limit events are joined. Criteria with tags are not limited, because the database could walk
+     *   an index in the requested order, and scan the whole table if there are no matches
+     *
      * @throws DbalException | JsonException
      */
-    private function addDcbQueryConstraints(QueryBuilder $queryBuilder, Query $dcbQuery): void
+    private function addDcbQueryConstraints(QueryBuilder $queryBuilder, Query $dcbQuery, string|null $positionCondition = null, int|null $limit = null, bool $backwards = false): void
     {
         if (!$dcbQuery->hasItems()) {
             return;
         }
         $this->config->resetUniqueParameterCount();
+        $order = $backwards ? 'DESC' : 'ASC';
         $criterionStatements = [];
+        $allCriteriaLimited = true;
         foreach ($dcbQuery as $dcbQueryItem) {
-            $criterionQueryBuilder = $this->config->connection->createQueryBuilder()
-                ->select('sequence_number')
-                ->from($this->config->eventTableName, 'events');
+            $itemPositionCondition = $dcbQueryItem->onlyLastEvent && $backwards ? null : $positionCondition;
+            if ($limit !== null && $dcbQueryItem->eventTypes !== null && $dcbQueryItem->tags === null && !$dcbQueryItem->onlyLastEvent) {
+                foreach ($dcbQueryItem->eventTypes->toStringArray() as $eventType) {
+                    $eventTypeParameterName = $this->config->createUniqueParameterName();
+                    $criterionQueryBuilder = $this->createCriterionQueryBuilder($itemPositionCondition)
+                        ->andWhere("type = :$eventTypeParameterName")
+                        ->setParameter($eventTypeParameterName, $eventType)
+                        ->orderBy('sequence_number', $order)
+                        ->setMaxResults($limit);
+                    // SQLite doesn't support ORDER BY and LIMIT in members of a compound SELECT
+                    $criterionStatements[] = 'SELECT sequence_number FROM (' . $criterionQueryBuilder->getSQL() . ') c';
+                    self::mergeParameters($queryBuilder, $criterionQueryBuilder);
+                }
+                continue;
+            }
+            $allCriteriaLimited = false;
+            $criterionQueryBuilder = $this->createCriterionQueryBuilder($itemPositionCondition);
             $this->applyDcbQueryItemConstraints($criterionQueryBuilder, $dcbQueryItem);
             $criterionStatements[] = $criterionQueryBuilder->getSQL();
-            $queryBuilder->setParameters([...$queryBuilder->getParameters(), ...$criterionQueryBuilder->getParameters()], [...$queryBuilder->getParameterTypes(), ...$criterionQueryBuilder->getParameterTypes()]);
+            self::mergeParameters($queryBuilder, $criterionQueryBuilder);
         }
         $joinQueryBuilder = $this->config->connection->createQueryBuilder()
             ->select('sequence_number')
             ->from('(' . implode(' UNION ALL ', $criterionStatements) . ')', 'h')
             ->groupBy('h.sequence_number');
+        if ($limit !== null && $allCriteriaLimited) {
+            $joinQueryBuilder->orderBy('h.sequence_number', $order)->setMaxResults($limit);
+        }
         $queryBuilder->innerJoin('events', '(' . $joinQueryBuilder->getSQL() . ')', 'eh', 'eh.sequence_number = events.sequence_number');
+    }
+
+    private function createCriterionQueryBuilder(string|null $positionCondition): QueryBuilder
+    {
+        $criterionQueryBuilder = $this->config->connection->createQueryBuilder()
+            ->select('sequence_number')
+            ->from($this->config->eventTableName, 'events');
+        if ($positionCondition !== null) {
+            $criterionQueryBuilder->andWhere($positionCondition);
+        }
+        return $criterionQueryBuilder;
+    }
+
+    private static function mergeParameters(QueryBuilder $queryBuilder, QueryBuilder $criterionQueryBuilder): void
+    {
+        $queryBuilder->setParameters([...$queryBuilder->getParameters(), ...$criterionQueryBuilder->getParameters()], [...$queryBuilder->getParameterTypes(), ...$criterionQueryBuilder->getParameterTypes()]);
     }
 
     /**
      * Alternative to {@see self::addDcbQueryConstraints()} for queries without "onlyLastEvent" that doesn't need a derived table.
-     * That table is materialized with all matching events regardless of the requested position and limit.
      *
      * @throws JsonException
      */
