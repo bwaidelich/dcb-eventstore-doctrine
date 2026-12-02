@@ -69,6 +69,8 @@ Status: accepted
 
 `read()` joins a derived table that contains all events matching the query, regardless of the requested position and limit. A query for a common event type pays for all events of that type, even for `limit: 1`.
 
+The derived table has been bounded since, see [the decision about bounding it](#bound-the-derived-table-by-position-and-limit). The `WHERE` clause is still faster for one event type.
+
 ### Decision
 
 `read()` applies a `Query` in the `WHERE` clause if it consists of one item with exactly one event type, no tags and without `onlyLastEvent`. The database can walk the index on `(type, sequence_number)` in the requested order. All other queries and append conditions keep the derived table.
@@ -93,6 +95,70 @@ Measurements with raw SQL in local Docker, best of 2 runs, for a query with one 
 | Two types only used early, backwards, `limit: 1` | MariaDB 11.4, 1M | 2ms | 969ms |
 
 Queries like this are typical, for example to check for the last event with a tag, and the cost grows with the log.
+
+## Bound the derived table by position and limit
+
+Status: accepted
+
+### Context
+
+Queries that don't qualify for [the `WHERE` clause](#apply-a-query-for-one-event-type-without-a-derived-table) join a derived table that contained all matching events, regardless of the requested position and limit. Reading a filtered stream page by page cost O(matching events) per page and O(matching events²) for a full pass. `wwwision/subscription-engine` reads like this with `limit: 5001` when a subscription boots: with 7.5M events on PostgreSQL 18, one batch for 4 event types took 2.6s (32s with a cold cache), and these batches took 230s of a 262s boot.
+
+The derived table had two more problems:
+
+- **Append conditions:** `after` was only applied outside of the derived table, so the condition collected all matching events of the log while the append lock is held.
+- **Plans:** on PostgreSQL, a merge join with the derived table can walk the primary key as well. Two event types only used early in the log, read backwards with `limit: 1`, took 7–13s with 5M events.
+
+### Decision
+
+The derived table is bounded:
+
+| Topic | Decision |
+|---|---|
+| Position | `from` of a read (`>=`, backwards `<=`) and `after` of an append condition (`>`) apply to each criterion of the derived table, and still to the outer query |
+| `onlyLastEvent` | Gets the position only for forward reads and append conditions. Backwards, `MAX()` below the position would return an earlier event instead of none |
+| Limit | A query item with event types, but without tags and `onlyLastEvent`, results in one criterion per event type with `ORDER BY` and the limit. Each criterion walks the index on `(type, sequence_number)` and stops after `limit` rows, and together they contain the first `limit` matches |
+| Limit of the derived table | If all criteria are limited, the grouped sequence numbers are ordered and limited before the join, so that only `limit` events are fetched and sorted with their payload |
+| Tags | Criteria with tags get the position, but no limit, and their query doesn't limit the derived table either. With `ORDER BY` and `LIMIT`, a tag without matches, read backwards with `limit: 1`, took 11.5s instead of 0.4ms on PostgreSQL |
+| Duplicates | Several criteria can match the same event, so the derived table is still grouped by `sequence_number` |
+| Syntax | SQLite doesn't allow `ORDER BY` and `LIMIT` in the members of a compound select, so each limited criterion is wrapped in a subselect, on all platforms |
+| Unchanged | Reads without `from` and `limit` (typically those for a decision), the `WHERE` clause for one event type, the public API and the schema |
+
+Measurements with raw SQL in local Docker, best of 2 runs, 5M synthetic events. "Many" are 4 event types with 25% of the events, "few" 3 event types with 0.3%, both evenly distributed. Positions are relative to the head. Before -> after in ms:
+
+| | PostgreSQL 17 | MySQL 8.4 | MariaDB 11.4 |
+|---|---|---|---|
+| Many, `limit: 5000` from the start | 116 -> 21 | 11182 -> 26 | 507 -> 18 |
+| Many, `limit: 5000` from 50% | 205 -> 20 | 4466 -> 24 | 230 -> 17 |
+| Many, `limit: 5000` from 90% | 287 -> 23 | 1261 -> 25 | 50 -> 17 |
+| Many, full pass with `limit: 5001` (250 pages) | 68s -> 7.5s | 1533s -> 8.5s | 68s -> 9.3s |
+| Few, `limit: 5000` from the start / 50% / 90% | 23 / 25 / 59 -> 27 / 24 / 7 | 48 / 33 / 11 -> 30 / 24 / 7 | 18 / 20 / 7 -> 23 / 20 / 5 |
+| 30 event types with 74% of the events, from 50% | 1058 -> 60 | 3889 -> 89 | 1058 -> 68 |
+| Tag without matches, backwards, `limit: 1` (same SQL) | 0.4 -> 0.4 | 3587 -> 3871 | 4485 -> 4536 |
+| Two types only used recently, `limit: 1` | 0.4 -> 0.4 | 1.8 -> 0.6 | 0.7 -> 0.5 |
+| Two types only used early, backwards, `limit: 1` | 9550 -> 0.7 | 1.2 -> 0.6 | 0.5 -> 0.4 |
+| Append condition, 2 items with type and tag, `after` head - 1000 | 21 -> 0.8 | 2693 -> 0.8 | 0.8 -> 0.7 |
+| Append condition, 2 common types, `after` head - 1000 | 136 -> 0.6 | 620 -> 1.2 | 0.5 -> 0.5 |
+| Append condition, `onlyLastEvent` with tag, `after` head - 1000 | 302 -> 12.5 | 1875 -> 0.6 | 1691 -> 0.9 |
+
+Append conditions with tags and an `after` at 1, 10% and 50% of the log are as fast as before or faster on all platforms. On MySQL and MariaDB, queries with tags scan the table and their duration varies by up to 50% between runs. For them, the medians of 5 alternating runs differ by less than 5%.
+
+### Consequences
+
+- Without tags, a page costs about the same regardless of its position and the size of the log. It's about 1.5 times slower than a `WHERE` clause with `type IN (…)` (PostgreSQL 13ms, MySQL 15ms, MariaDB 11ms for many from the start), which isn't an option, see the rejected alternatives of [the decision about one event type](#apply-a-query-for-one-event-type-without-a-derived-table).
+- Queries with a tagged item only benefit from the position. Two items with event types and an item with type and tag from 50%: PostgreSQL 512 -> 395ms, MySQL 4793 -> 1332ms, MariaDB 2310 -> 253ms.
+- A query with many event types results in one criterion per type with up to `limit` rows each. 30 types with `limit: 5000` group up to 150,000 sequence numbers.
+- Unchanged by this decision: on MySQL and MariaDB, queries with tags scan the table, because there's no index for tags. This took 1.5–4s with 5M events, including append conditions with an old `after`.
+
+### Rejected alternatives
+
+**Only the position, without limits:** about 5 lines and enough for append conditions, but a page still contains all matches after its position, so a full pass stays quadratic: many from the start took 115ms on PostgreSQL and 5952ms on MySQL.
+
+**Limiting criteria with tags:** see "Tags" above.
+
+**Limiting the derived table although a criterion isn't limited:** PostgreSQL walks the primary key again, 11.6s for a tag without matches, backwards, `limit: 1`.
+
+**One criterion for all event types of an item, with the limit:** for several types, the index on `(type, sequence_number)` doesn't return the events ordered by `sequence_number`, so all matches have to be collected before the limit applies.
 
 ## Wait for new events by polling
 
@@ -246,7 +312,7 @@ The head has to be determined first: taking `after` from the reads can lose an u
 | Cost of keeping it | About 15 lines and one test in this package. New read paths have to handle it |
 | Owner | `QueryItem` of `wwwision/dcb-eventstore`. Rejecting it here only would make code written against `EventStore` fail depending on the adapter. Silently ignoring it isn't an option: reads would return every matching event |
 | Removal | A later major version of the core package, after other adapters and `AtomicProjection` of `wwwision/dcb-tools` and `wwwision/dcb-library` have migrated |
-| Benchmark before removal | A `limit: 1` read for several event types uses the derived table with all matching events, so it could be much slower than `MAX()`. This hasn't been measured |
+| Benchmark before removal | A `limit: 1` read for several event types no longer collects all matching events, see [the decision about bounding the derived table](#bound-the-derived-table-by-position-and-limit). It hasn't been compared with `MAX()` |
 | Derived table | Removing `onlyLastEvent` wouldn't remove it: using the `WHERE` clause for all queries was rejected because of query plans, see [the decision about `read()`](#apply-a-query-for-one-event-type-without-a-derived-table) |
 | Append conditions | The flag makes no semantic difference there: the last match is after a position if any match is. Simplifying these queries is a separate change that requires benchmarks, because they run while the append lock is held |
 
