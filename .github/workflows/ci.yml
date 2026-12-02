@@ -213,5 +213,7 @@ jobs:
       - name: Run PHPStan
         run: composer run-script test:phpstan
 
+      # PHP CS Fixer recommends the lowest supported PHP version, and doesn't support new PHP versions right away
       - name: Run code style check
+        if: matrix.php-version == '8.3'
         run: composer run-script test:cs
