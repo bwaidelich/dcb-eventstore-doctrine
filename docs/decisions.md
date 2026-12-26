@@ -336,9 +336,11 @@ Status: accepted
 
 They stay in this package until a consumer outside of it needs them.
 
+Update: `head()` is part of `EventStore` since version 6 of the core package, because that version breaks every implementation anyway. This package implements it since version 8.0 without a change in behavior. `createWaiter()` stays here.
+
 | Feature | Reason |
 |---|---|
-| `head()` | Adding it to `EventStore` breaks every implementation and requires a major version of the core package. `read(Query::all(), ReadOptions::create(limit: 1, backwards: true))` already determines the head with any adapter. It isn't part of the DCB specification either |
+| `head()` (until 8.0) | Adding it to `EventStore` breaks every implementation and requires a major version of the core package. `read(Query::all(), ReadOptions::create(limit: 1, backwards: true))` already determines the head with any adapter. It isn't part of the DCB specification either |
 | `EventStoreWaiter` | No consumer outside of this package so far |
 
 These guarantees aren't specific to this package though, and should be documented in `EventStore` of the core package: a reader never sees a position before all lower ones that are going to be committed, and failures of the underlying storage result in a `RuntimeException`, also while iterating over read events. A portable test for the order should get its own group in the test base of the core package, so that adapters can opt out while they are being checked. Until then, `AppendOrderingTest` stays here. None of this blocks a release of this package.

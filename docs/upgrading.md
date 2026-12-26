@@ -5,6 +5,7 @@
 This version requires version 6 of `wwwision/dcb-eventstore`. The database schema is unchanged.
 
 - **Return value:** `append()` returns the `SequencePosition` of the last appended event instead of `void`. Code that ignores the return value works without a change. Classes that implement or decorate `EventStore` have to return the position as well.
+- **Head:** `head()` is part of the `EventStore` interface now, so it can be used without depending on `DoctrineEventStore`. Its behavior is unchanged. Classes that implement or decorate `EventStore` have to add it.
 - **Empty appends:** `append()` throws an `InvalidArgumentException` if no events are passed. Previously, this resulted in a `RuntimeException` because of invalid SQL.
 
 ## Upgrading to 7.0
