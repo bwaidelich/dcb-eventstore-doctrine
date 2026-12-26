@@ -326,6 +326,7 @@ To distribute a projection across several workers, see [Multiple workers for one
 ## Good to know
 
 - **No surrounding transaction:** `append()` fails if a transaction is active on its connection, so events can't be appended as part of a transaction of your application. Use a separate connection if needed.
+- **Position:** `append()` returns the position of the last event it appended, also if other processes append at the same time.
 - **Throughput:** appends to the same event table run one at a time, which limits the number of appends per second. The limit applies per append and not per event, so append events together if you can. [Details](docs/advanced.md#event-ordering)
 - **Reliable order:** a reader never sees an event before all events with a lower position that are going to be committed, so it is safe to persist a position. This doesn't hold for multi-primary setups like Galera, or for writers that bypass this package. [Details](docs/advanced.md#event-ordering)
 - **Errors:** database and JSON failures result in a `RuntimeException`, also while iterating over read events. `ConditionalAppendFailed` extends `RuntimeException`, so catch it first. [Details](docs/advanced.md#exceptions)
@@ -334,7 +335,7 @@ To distribute a projection across several workers, see [Multiple workers for one
 ## Further reading
 
 - [Advanced topics](docs/advanced.md): event ordering, multiple workers, exceptions, waiting for new events
-- [Upgrading to 7.0](docs/upgrading.md)
+- [Upgrading](docs/upgrading.md)
 - [Decisions](docs/decisions.md): why things are the way they are, including measurements
 - [wwwision/dcb-eventstore](https://github.com/bwaidelich/dcb-eventstore): the core package with its full API
 - [dcb.events](https://dcb.events/): introduction to Dynamic Consistency Boundaries and its specification
