@@ -17,6 +17,7 @@ use Doctrine\DBAL\Schema\Schema;
 use Doctrine\DBAL\Schema\Table;
 use Doctrine\DBAL\Types\Type;
 use Doctrine\DBAL\Types\Types;
+use InvalidArgumentException;
 use JsonException;
 use RuntimeException;
 use Webmozart\Assert\Assert;
@@ -38,7 +39,9 @@ use function hash;
 use function implode;
 use function iterator_to_array;
 use function json_encode;
+use function preg_match;
 use function sprintf;
+use function str_contains;
 use function strrpos;
 use function substr;
 
@@ -283,6 +286,7 @@ final class DoctrineEventStore implements EventStore
             $events = Events::fromArray([$events]);
         }
         foreach ($events as $event) {
+            $this->assertStorable($event);
             $selects[] = "SELECT :e{$eventIndex}_type type, :e{$eventIndex}_data data, :e{$eventIndex}_metadata" . ($this->config->isPostgreSQL() ? '::jsonb' : '') . " metadata, :e{$eventIndex}_tags" . ($this->config->isPostgreSQL() ? '::jsonb' : '') . " tags, :e{$eventIndex}_recordedAt" . ($this->config->isPostgreSQL() ? '::timestamp' : '') . ' recorded_at';
             try {
                 $tags = json_encode($event->tags, JSON_THROW_ON_ERROR);
@@ -326,6 +330,26 @@ final class DoctrineEventStore implements EventStore
     }
 
     // -------------------------------------
+
+    /**
+     * The databases can't store every string, and some change it silently instead of failing
+     *
+     * @throws InvalidArgumentException
+     */
+    private function assertStorable(Event $event): void
+    {
+        if ($this->config->isSQLite()) {
+            return;
+        }
+        // MariaDB replaces invalid bytes with "?"
+        if (preg_match('//u', $event->data->value) !== 1) {
+            throw new InvalidArgumentException(sprintf('The data of the event of type "%s" is not valid UTF-8, which the database cannot store', $event->type->value), 1798293601);
+        }
+        // the PostgreSQL driver passes strings NUL-terminated, so everything after a NUL byte would be lost
+        if ($this->config->isPostgreSQL() && (str_contains($event->data->value, "\0") || str_contains($event->type->value, "\0"))) {
+            throw new InvalidArgumentException('The type or data of an event contains a NUL byte, which PostgreSQL cannot store', 1798293602);
+        }
+    }
 
     /**
      * @param array<int<0, max>|string, mixed> $parameters
@@ -430,7 +454,7 @@ final class DoctrineEventStore implements EventStore
                 foreach ($dcbQueryItem->eventTypes->toStringArray() as $eventType) {
                     $eventTypeParameterName = $this->config->createUniqueParameterName();
                     $criterionQueryBuilder = $this->createCriterionQueryBuilder($itemPositionCondition)
-                        ->andWhere("type = :$eventTypeParameterName")
+                        ->andWhere($this->eventTypeCondition("= :$eventTypeParameterName"))
                         ->setParameter($eventTypeParameterName, $eventType)
                         ->orderBy('sequence_number', $order)
                         ->setMaxResults($limit);
@@ -443,7 +467,13 @@ final class DoctrineEventStore implements EventStore
             $allCriteriaLimited = false;
             $criterionQueryBuilder = $this->createCriterionQueryBuilder($itemPositionCondition);
             $this->applyDcbQueryItemConstraints($criterionQueryBuilder, $dcbQueryItem);
-            $criterionStatements[] = $criterionQueryBuilder->getSQL();
+            if ($this->config->isMySQL() && $dcbQueryItem->onlyLastEvent && $dcbQueryItem->tags === null && count($dcbQueryItem->eventTypes?->toStringArray() ?? []) === 1) {
+                // MAX() can't be read from the index because of the exact comparison of the event type, but the last entry can
+                $criterionQueryBuilder->select('sequence_number')->orderBy('sequence_number', 'DESC')->setMaxResults(1);
+                $criterionStatements[] = 'SELECT sequence_number FROM (' . $criterionQueryBuilder->getSQL() . ') c';
+            } else {
+                $criterionStatements[] = $criterionQueryBuilder->getSQL();
+            }
             self::mergeParameters($queryBuilder, $criterionQueryBuilder);
         }
         $joinQueryBuilder = $this->config->connection->createQueryBuilder()
@@ -504,6 +534,15 @@ final class DoctrineEventStore implements EventStore
     }
 
     /**
+     * The collation of the type column on MySQL/MariaDB ignores case and trailing spaces, so the bytes have to be compared as well.
+     * The first comparison is still required, because only that one can use the index
+     */
+    private function eventTypeCondition(string $comparison): string
+    {
+        return $this->config->isMySQL() ? "type $comparison AND CAST(type AS BINARY) $comparison" : "type $comparison";
+    }
+
+    /**
      * @return list<string> conditions that have to be combined with AND. The required parameters are added to the $queryBuilder
      * @throws JsonException
      */
@@ -512,7 +551,7 @@ final class DoctrineEventStore implements EventStore
         $conditions = [];
         if ($dcbQueryItem->eventTypes !== null) {
             $eventTypesParameterName = $this->config->createUniqueParameterName();
-            $conditions[] = "type IN (:$eventTypesParameterName)";
+            $conditions[] = $this->eventTypeCondition("IN (:$eventTypesParameterName)");
             $queryBuilder->setParameter($eventTypesParameterName, $dcbQueryItem->eventTypes->toStringArray(), ArrayParameterType::STRING);
         }
         if ($dcbQueryItem->tags !== null) {

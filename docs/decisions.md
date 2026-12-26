@@ -364,3 +364,27 @@ Neither is part of 7.0. The implementation and its decision records are kept on 
 
 - **Partitioned reads:** if measurements show that reading, not handling, is the bottleneck of a projection.
 - **Notifications:** if a consumer needs a lower latency. Sending the notification best-effort after the commit, ignoring its failures, and listening only while waiting would avoid the failing appends.
+
+## Compare event types byte by byte on MySQL/MariaDB
+
+Status: accepted
+
+### Context
+
+The `type` column has the default collation of the `ascii` character set, which ignores case and trailing spaces. A query for `foo` returned `Foo` as well, and an append condition for `foo` failed because of a `Foo` event.
+
+### Decision
+
+Queries and append conditions compare the bytes in addition: `type IN (…) AND CAST(type AS BINARY) IN (…)`. The first comparison uses the index as before, the second one only filters its result. It applies without running `setup()` again.
+
+With the second comparison, databases can't read `MAX(sequence_number)` of one event type from the index anymore. So `onlyLastEvent` for one event type without tags uses `ORDER BY sequence_number DESC LIMIT 1` instead. Measurements with raw SQL in local Docker, 1M events, 25% of them of that type:
+
+| | MySQL 8.4 | MariaDB 11.4 |
+|---|---|---|
+| `MAX()`, before | 0.4ms | 0.4ms |
+| `MAX()` with the second comparison | 85ms | 130ms |
+| `ORDER BY … LIMIT 1` with the second comparison | 0.4ms | 0.3ms |
+
+### Rejected alternatives
+
+**Changing the collation to `ascii_bin`:** has to rebuild the indexes of existing tables, which blocks appends, and only takes effect after `setup()`. It also still ignores trailing spaces.

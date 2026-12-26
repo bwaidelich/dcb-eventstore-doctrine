@@ -64,6 +64,15 @@ foreach ($eventStore->read(Query::all(), ReadOptions::create(from: $checkpoint?-
 
 If the database fails or JSON can't be converted, the event store throws a `RuntimeException` with the original exception as `getPrevious()`. This also applies while iterating over read events, because they are fetched lazily.
 
+`append()` throws an `InvalidArgumentException` if the database can't store the data of an event unchanged. Nothing is appended then:
+
+| Event data | PostgreSQL | MySQL/MariaDB | SQLite |
+|---|---|---|---|
+| Invalid UTF-8, for example binary data | rejected | rejected | ✓ |
+| NUL bytes | rejected | ✓ | ✓ |
+
+To store such data on all databases, encode it, for example with Base64.
+
 The event store doesn't reconnect on its own. A long-running process can lose an idle connection, for example because of `wait_timeout` on MySQL/MariaDB, and the next call then fails. To recover, catch the `RuntimeException` and call `close()` on the connection: DBAL reconnects with the next statement. Before repeating an `append()`, keep in mind that the connection might have been lost after the commit. With an append condition that matches the appended events, the repeated call fails instead of appending them twice. Without one, the events can end up in the store twice.
 
 ## Waiting for new events
