@@ -343,6 +343,32 @@ They stay in this package until a consumer outside of it needs them.
 
 These guarantees aren't specific to this package though, and should be documented in `EventStore` of the core package: a reader never sees a position before all lower ones that are going to be committed, and failures of the underlying storage result in a `RuntimeException`, also while iterating over read events. A portable test for the order should get its own group in the test base of the core package, so that adapters can opt out while they are being checked. Until then, `AppendOrderingTest` stays here. None of this blocks a release of this package.
 
+## Return the position from `append()`
+
+Status: accepted
+
+### Context
+
+`EventStore::append()` returns the position of the last appended event since version 6 of the core package. The position has to be correct if other processes append at the same time, and determining it extends the time that the append lock is held.
+
+### Decision
+
+| Database | Position | Additional statement |
+|---|---|---|
+| PostgreSQL | `INSERT ... RETURNING` in a common table expression that selects the highest position | No |
+| MySQL/MariaDB | `head()`, before the lock is released | Yes, a lookup in the primary key |
+| SQLite | `lastInsertId()`, which is the last row that the connection inserted | No |
+
+On MySQL and MariaDB the events are committed before the position is determined. If that fails, `append()` throws a `RuntimeException` and must not retry, because that would append the events twice.
+
+### Rejected alternatives
+
+**`LAST_INSERT_ID()` on MySQL/MariaDB:** returns the position of the first inserted event. Adding the number of events is only correct if `auto_increment_increment` is 1.
+
+**`INSERT ... RETURNING` on MariaDB:** MySQL doesn't support it, so this would be a third variant to save one lookup.
+
+**`head()` on all databases:** adds a round trip on PostgreSQL while the lock is held. SQLite has no lock, so the result could be the position of another writer.
+
 ## Defer partitioned reads and notifications
 
 Status: accepted

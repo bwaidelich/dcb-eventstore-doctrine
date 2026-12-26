@@ -271,7 +271,7 @@ final class DoctrineEventStore implements EventStore
         return new PollingWaiter(DoctrineEventStoreConfiguration::create($dedicatedConnection, $this->config->eventTableName), $pollIntervalSeconds);
     }
 
-    public function append(Events|Event $events, AppendCondition|null $condition = null): void
+    public function append(Events|Event $events, AppendCondition|null $condition = null): SequencePosition
     {
         Assert::eq($this->config->connection->getTransactionNestingLevel(), 0, 'Failed to commit events because a database transaction is active already');
 
@@ -282,6 +282,7 @@ final class DoctrineEventStore implements EventStore
         if ($events instanceof Event) {
             $events = Events::fromArray([$events]);
         }
+        Assert::minCount($events, 1, 'At least one event is required to append');
         foreach ($events as $event) {
             $selects[] = "SELECT :e{$eventIndex}_type type, :e{$eventIndex}_data data, :e{$eventIndex}_metadata" . ($this->config->isPostgreSQL() ? '::jsonb' : '') . " metadata, :e{$eventIndex}_tags" . ($this->config->isPostgreSQL() ? '::jsonb' : '') . " tags, :e{$eventIndex}_recordedAt" . ($this->config->isPostgreSQL() ? '::timestamp' : '') . ' recorded_at';
             try {
@@ -319,10 +320,14 @@ final class DoctrineEventStore implements EventStore
                 throw new RuntimeException(sprintf('Failed to build the append condition: %s', $e->getMessage()), 1793840003, $e);
             }
         }
-        $affectedRows = $this->commitStatement($statement, $parameters, $parameterTypes);
-        if ($affectedRows === 0 && $condition !== null) {
-            throw $condition->after === null ? ConditionalAppendFailed::becauseMatchingEventsExist() : ConditionalAppendFailed::becauseMatchingEventsExistAfterSequencePosition($condition->after);
+        $position = $this->commitStatement($statement, $parameters, $parameterTypes);
+        if ($position !== null) {
+            return $position;
         }
+        if ($condition === null) {
+            throw new RuntimeException('Failed to commit events: The database did not insert any rows', 1798290001);
+        }
+        throw $condition->after === null ? ConditionalAppendFailed::becauseMatchingEventsExist() : ConditionalAppendFailed::becauseMatchingEventsExistAfterSequencePosition($condition->after);
     }
 
     // -------------------------------------
@@ -330,8 +335,9 @@ final class DoctrineEventStore implements EventStore
     /**
      * @param array<int<0, max>|string, mixed> $parameters
      * @param array<int<0, max>|string, ArrayParameterType|ParameterType|Type|string> $parameterTypes
+     * @return SequencePosition|null the position of the last inserted event, or NULL if no event was inserted
      */
-    private function commitStatement(string $statement, array $parameters, array $parameterTypes): int
+    private function commitStatement(string $statement, array $parameters, array $parameterTypes): SequencePosition|null
     {
         $retryWaitInterval = 0.005;
         $maxRetryAttempts = 10;
@@ -360,12 +366,12 @@ final class DoctrineEventStore implements EventStore
                         throw new RuntimeException(sprintf('Failed to acquire advisory lock "%s" for event store append', $mysqlAdvisoryLockName));
                     }
                 }
-                $affectedRows = (int) $this->config->connection->executeStatement($statement, $parameters, $parameterTypes);
+                $position = $this->insertEvents($statement, $parameters, $parameterTypes);
                 if ($transactionStarted) {
                     $this->config->connection->executeStatement('COMMIT');
                     $transactionStarted = false;
                 }
-                return $affectedRows;
+                return $position;
             } catch (DeadlockException $e) {
                 if ($retryAttempt >= $maxRetryAttempts) {
                     throw new RuntimeException(sprintf('Failed after %d retry attempts', $retryAttempt), 1686565685, $e);
@@ -400,6 +406,35 @@ final class DoctrineEventStore implements EventStore
                 }
             }
         }
+    }
+
+    /**
+     * Executes the INSERT statement and determines the position of the last inserted event. On PostgreSQL and MySQL/MariaDB,
+     * this has to be called while holding the append lock. See docs/decisions.md
+     *
+     * @param array<int<0, max>|string, mixed> $parameters
+     * @param array<int<0, max>|string, ArrayParameterType|ParameterType|Type|string> $parameterTypes
+     * @throws DbalException
+     */
+    private function insertEvents(string $statement, array $parameters, array $parameterTypes): SequencePosition|null
+    {
+        $connection = $this->config->connection;
+        if ($this->config->isPostgreSQL()) {
+            $position = $connection->fetchOne("WITH inserted AS ($statement RETURNING sequence_number) SELECT MAX(sequence_number) FROM inserted", $parameters, $parameterTypes);
+        } elseif ((int) $connection->executeStatement($statement, $parameters, $parameterTypes) === 0) {
+            return null;
+        } elseif ($this->config->isMySQL()) {
+            // LAST_INSERT_ID() is the position of the first event, and the following ones depend on auto_increment_increment.
+            // The events are committed already: head() throws a RuntimeException rather than a DBAL exception, so that a failure isn't retried
+            return $this->head();
+        } else {
+            $position = $connection->lastInsertId();
+        }
+        if ($position === null) {
+            return null;
+        }
+        Assert::numeric($position);
+        return SequencePosition::fromInteger((int) $position);
     }
 
     /**

@@ -1,5 +1,12 @@
 # Upgrading
 
+## Upgrading to 8.0
+
+This version requires version 6 of `wwwision/dcb-eventstore`. The database schema is unchanged.
+
+- **Return value:** `append()` returns the `SequencePosition` of the last appended event instead of `void`. Code that ignores the return value works without a change. Classes that implement or decorate `EventStore` have to return the position as well.
+- **Empty appends:** `append()` throws an `InvalidArgumentException` if no events are passed. Previously, this resulted in a `RuntimeException` because of invalid SQL.
+
 ## Upgrading to 7.0
 
 ### PostgreSQL
