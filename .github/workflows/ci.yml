@@ -21,6 +21,7 @@ jobs:
         php-version:
           - '8.3'
           - '8.4'
+          - '8.5'
           - 'latest'
         dependencies:
           - 'lowest'
@@ -59,6 +60,16 @@ jobs:
 
         exclude:
           # doctrine/dbal 3.x leads to deprecation warnings on PHP 8.5+, so we skip it for now
+          - php-version: '8.5'
+            dependencies: 'lowest'
+            database:
+              image: 'postgres:16'
+
+          - php-version: '8.5'
+            dependencies: 'lowest'
+            database:
+              image: 'postgres:17'
+
           - php-version: 'latest'
             dependencies: 'lowest'
             database:
@@ -137,6 +148,7 @@ jobs:
         php-version:
           - '8.3'
           - '8.4'
+          - '8.5'
           - 'latest'
         dependencies:
           - 'lowest'
@@ -144,6 +156,9 @@ jobs:
 
         exclude:
           # doctrine/dbal 3.x leads to deprecation warnings on PHP 8.5+, so we skip it for now
+          - php-version: '8.5'
+            dependencies: 'lowest'
+
           - php-version: 'latest'
             dependencies: 'lowest'
 
